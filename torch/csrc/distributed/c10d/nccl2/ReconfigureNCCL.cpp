@@ -482,7 +482,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
           "NCCL commRevoke failed during reconfigure");
     }
 
-    detachMemoryHook();
+    deregisterAllocatorSegments();
     retireComm();
 
     oldComm = std::exchange(nccl_comm_, nullptr);
