@@ -7,17 +7,166 @@ on:
   pull_request:
     paths:
       - .github/workflows/experimental-unstable.yml
+  push:
+    branches:
+      - jathu/**
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}-${{ github.event_name == 'workflow_dispatch' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'workflow_dispatch' }}
   cancel-in-progress: true
 
 permissions:
+  id-token: write
   contents: read
 
 jobs:
-  placeholder:
+  build:
     if: github.repository_owner == 'pytorch'
-    runs-on: ubuntu-24.04
+    name: build (${{ matrix.environment }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # What is built and tested. The test job gets the fields of its environment too.
+        include:
+          - environment: cpu
+            image: pytorch-linux-jammy-py3.11-clang21
+            builder: mt-l-x86iavx512-48-384
+            # The type of runner whose test times tools/tci/times/cpu.json holds.
+            tester: mt-l-x86iavx512-16-128
+          - environment: cuda
+            image: pytorch-linux-jammy-cuda13.2-cudnn9-py3-gcc11
+            # With a GPU: the tests of a device are listed only where there is one. The
+            # container gets it without main's `--gpus all`, which these runners ignore.
+            builder: mt-l-x86iavx512-29-115-t4
+            # The type of runner whose test times tools/tci/times/cuda.json holds.
+            tester: mt-l-x86aavx2-11-41-l4
+            # For the bindings of CUPTI that the build generates.
+            packages: libclang
+            # What .ci/pytorch/build.sh sets for this build on main.
+            flags: >-
+              TORCH_CUDA_ARCH_LIST="7.5 8.9" USE_FBGEMM=0 FLASH_ATTENTION_MAX_JOBS=2
+              MAX_JOBS=$(($(nproc) - 1)) LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2
+            # What .ci/pytorch/test.sh sets for its tests on main: one GPU, the tests
+            # of a device for CUDA only, and none of the classes that need no device
+            # (hw_classification GENERIC): the cpu environment runs those.
+            variables: |
+              CUDA_VISIBLE_DEVICES=0
+              PYTORCH_TESTING_DEVICE_ONLY_FOR=cuda
+              PYTORCH_TEST_EXCLUDE_HW_CLASSIFICATION=GENERIC
+    runs-on: ${{ matrix.builder }}
+    outputs:
+      # A matrix entry for each shard of the environment's plan, for the test job.
+      # GitHub keeps the outputs of a matrix job by name: one for each environment.
+      cpu: ${{ steps.plan.outputs.cpu }}
+      cuda: ${{ steps.plan.outputs.cuda }}
+    container:
+      # The tag ends in the hash of .ci/docker: git rev-parse HEAD:.ci/docker
+      image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/ci-image:${{ matrix.image }}-b49920099bc234f0197919581fdcdff8bcb37863
+    env:
+      # The compiler cache that the builds on main fill.
+      SCCACHE_BUCKET: ossci-compiler-cache-circleci-v2
+      SCCACHE_REGION: us-east-1
+      # The cache hits only with the compiler and flags of those builds.
+      CC: gcc
+      CXX: g++
+      CMAKE_PREFIX_PATH: /opt/python-3.11-venv
+      WERROR: 1
     steps:
-      - run: echo ok
+      - uses: aws-actions/configure-aws-credentials@8df5847569e6427dd6c4fb1cf565c83acfa8afa7
+        with:
+          role-to-assume: arn:aws:iam::308535385114:role/arc
+          aws-region: us-east-1
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      # One process per submodule, with the token that checkout left in .git/config.
+      - run: |
+          auth=$(git config --get http.https://github.com/.extraheader)
+          git submodule init -q
+          git submodule status | awk '{print $2}' |
+            xargs -P 8 -n 1 git -c "http.https://github.com/.extraheader=$auth" submodule update --init --depth=1 --recursive --
+      - run: python -m pip install numpy==2.0.2 ${{ matrix.packages }}
+      - run: env ${{ matrix.flags }} python -m build --wheel --no-isolation
+      - run: sccache --show-stats
+      - uses: seemethere/upload-artifact-s3@baba72d0712b404f646cebe0730933554ebce96a # v5.1.0
+        with:
+          name: wheel-${{ matrix.environment }}
+          path: dist/*.whl
+          s3-bucket: gha-artifacts
+          retention-days: 1
+          if-no-files-found: error
+      # With the image's numpy again: its scipy does not load with the build's numpy 2.
+      - run: python -m pip install dist/*.whl numpy==1.26.4
+      # From here on: the variables under which the environment's tests are listed and run.
+      - run: printf '%s' "${{ matrix.variables }}" >> "$GITHUB_ENV"
+      # The tests of every test file, listed by forks of processes that share its imports.
+      - run: python -m tools.tci collect --output tci-tests.json.gz
+      # Shards of about 20 minutes, from the times of the environment.
+      - id: plan
+        env:
+          ENVIRONMENT: ${{ toJSON(matrix) }}
+        run: python -m tools.tci shard --tests tci-tests.json.gz --times tools/tci/times/${{ matrix.environment }}.json --output tci-plan.json --matrix "$GITHUB_OUTPUT" "$ENVIRONMENT"
+      - uses: seemethere/upload-artifact-s3@baba72d0712b404f646cebe0730933554ebce96a # v5.1.0
+        with:
+          name: tci-${{ matrix.environment }}
+          path: tci-*.json*
+          s3-bucket: gha-artifacts
+          retention-days: 1
+          if-no-files-found: error
+
+  test:
+    needs: build
+    name: test (${{ matrix.environment }}, ${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # A job for each shard of each environment: the entries the builds wrote, joined.
+        include: ${{ fromJSON(format('[{0},{1}]', needs.build.outputs.cpu, needs.build.outputs.cuda)) }}
+    runs-on: ${{ matrix.tester }}
+    # A shard is planned to take 20 minutes. Without this a job that hangs runs for 6 hours.
+    timeout-minutes: 90
+    container:
+      image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/ci-image:${{ matrix.image }}-b49920099bc234f0197919581fdcdff8bcb37863
+    env:
+      # The compiler cache, as in the test jobs on main, whose times the plan uses: the
+      # tests that compile C++ extensions do it through sccache.
+      SCCACHE_BUCKET: ossci-compiler-cache-circleci-v2
+      SCCACHE_REGION: us-east-1
+    steps:
+      - uses: aws-actions/configure-aws-credentials@8df5847569e6427dd6c4fb1cf565c83acfa8afa7
+        with:
+          role-to-assume: arn:aws:iam::308535385114:role/arc
+          aws-region: us-east-1
+          # Longer than the job's 90 minutes: the test reports are uploaded when it ends.
+          role-duration-seconds: 7200
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      # Without submodules: the tests run against the wheel.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      # The wheel and the plan that the environment's build uploaded.
+      - uses: seemethere/download-artifact-s3@1da556a7aa0a088e3153970611f6c432d58e80e6 # v4.2.0
+        with:
+          name: wheel-${{ matrix.environment }}
+          path: dist
+          s3-bucket: gha-artifacts
+      - uses: seemethere/download-artifact-s3@1da556a7aa0a088e3153970611f6c432d58e80e6 # v4.2.0
+        with:
+          name: tci-${{ matrix.environment }}
+          s3-bucket: gha-artifacts
+      - run: python -m pip install dist/*.whl
+      # The variables under which the environment's tests were listed.
+      - run: printf '%s' "${{ matrix.variables }}" >> "$GITHUB_ENV"
+      # The job's id, by which the reports of the tests name the job. It is
+      # job.check_run_id, written so that the actionlint pinned here (1.7.7) accepts it.
+      - run: echo "JOB_ID=${{ fromJSON(toJSON(job)).check_run_id }}" >> "$GITHUB_ENV"
+      # The test files of this shard, three at a time. Each writes a report of its test
+      # runs to test/torchci-reports.
+      - run: python -m tools.tci run --plan tci-plan.json --shard ${{ matrix.shard }}
+      # The reports, also of a shard that failed, under the key the test pages of the HUD
+      # are filled from: https://hud.pytorch.org/tests/pytorch/pytorch/commit/<sha>
+      - if: always()
+        uses: seemethere/upload-artifact-s3@baba72d0712b404f646cebe0730933554ebce96a # v5.1.0
+        with:
+          path: test/torchci-reports/*.report.jsonl
+          s3-bucket: gha-artifacts
+          s3-prefix: torchci-reports/${{ github.repository }}/${{ github.run_id }}/${{ env.JOB_ID }}
+          retention-days: 14
+          if-no-files-found: error
