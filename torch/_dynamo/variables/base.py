@@ -21,6 +21,7 @@ import functools
 import inspect
 import logging
 import operator
+import sys
 import textwrap
 from collections.abc import Callable, ItemsView, KeysView, ValuesView
 from contextvars import ContextVar
@@ -347,12 +348,19 @@ def _check_method_arity(
     flags: MethodFlags,
     args: Any,
     kwargs: Any,
+    *,
+    owner: type | None = None,
 ) -> None:
     # Centralized arity check for a tp_methods handler, driven by MethodFlags,
     # raising the same TypeErrors CPython raises for builtin methods. Shared by
     # Method and callers that run the handler directly (e.g. tensor.py).
     n = len(args)
-    qualname = f"{vt.python_type_name()}.{name}"
+    prefix = (
+        vt.python_type_name()
+        if owner is None
+        else type.__dict__["__qualname__"].__get__(owner)
+    )
+    qualname = f"{prefix}.{name}"
     if kwargs and not (flags & MethodFlags.KEYWORDS):
         raise_type_error(tx, f"{qualname}() takes no keyword arguments")
     if flags & (MethodFlags.NOARGS | MethodFlags.O):
@@ -810,7 +818,9 @@ def _wrap_objobjargproc(
 ) -> VariableTracker:
     if kwargs:
         raise_type_error(tx, "this method takes no keyword arguments")
-    check_positional(tx, "", len(args), 2, 2)
+    # CPython gh-123446 added the slot name in 3.14.
+    name = "__setitem__" if sys.version_info >= (3, 14) else ""
+    check_positional(tx, name, len(args), 2, 2)
     [key, value] = args
     return func(self, tx, key, value)
 
@@ -1232,7 +1242,20 @@ class SlotDef:
     impl: str
     group: SlotGroup
     slot: int
-    wrapper: WrapperType
+    raw_wrapper: WrapperType
+
+    def wrapper(
+        self,
+        vt: VariableTracker,
+        tx: InstructionTranslatorBase,
+        impl: Callable[..., VariableTracker],
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        # Only these slot wrappers accept keywords in CPython's slotdefs table.
+        if kwargs and self.raw_wrapper not in (wrap_call, _wrap_init, _wrap_new):
+            raise_type_error(tx, f"wrapper {self.name}() takes no keyword arguments")
+        return self.raw_wrapper(vt, tx, impl, args, kwargs)
 
     def __call__(
         self,
@@ -1244,7 +1267,8 @@ class SlotDef:
         """Call the impl via the wrapper, passing self, tx, and args."""
         vt = vt.realize()
         func = getattr(type(vt), self.impl)
-        return self.wrapper(vt, tx, func, args, kwargs)
+        wrapper = self.wrapper if kwargs else self.raw_wrapper
+        return wrapper(vt, tx, func, args, kwargs)
 
 
 def SQSLOT(name: str, impl: str, slot: int, wrapper: WrapperType) -> SlotDef:
